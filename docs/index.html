@@ -14,7 +14,7 @@
   var API_SNAP = '/api/a-share/prices/snapshot';
   var API_HIST = '/api/a-share/prices/historical';
   var HOT_HEADER = ['排名', '股票代码', '股票名称', '现价', '当时涨幅(%)', '热度', '交易所', '抓取时间'];
-  var VERSION = '13.8.9';
+  var VERSION = '13.9.9';
 
   var origFetch = window.fetch ? window.fetch.bind(window) : null;
 
@@ -58,13 +58,15 @@
     'https://cdn.jsdelivr.net/gh/huuohuo/fuyao-hot@main/docs',
     'https://gcore.jsdelivr.net/gh/huuohuo/fuyao-hot@main/docs'
   ];
-  var CLOUD_MAX_NEW = 120;
+  /* 近 7 天整点共 167～168 格，一次同步取 240 条（约 10 天）才能把 7 天覆盖率一次补齐；旧值 120 会只到 71%。 */
+  var CLOUD_MAX_NEW = 240;
+  var CLOUD_CONCURRENCY = 6;
   /* 东财 em 列补全：em 是 2026-12-04 15:00 才上线的，老版本同步的记录缺 emRank 字段。
      升级后对最近 EM_BACKFILL_LEN 条缺 emRank 的记录强制重下；新 cloudConvert 会写入该字段，不会死循环。 */
   var EM_BACKFILL_LEN = 72;
   var cloudState = {
     running: false, done: false, added: 0, skipped: 0, failed: 0,
-    cloudTotal: 0, alreadyHave: 0, source: '', error: ''
+    cloudTotal: 0, alreadyHave: 0, source: '', error: '', totalTodo: 0
   };
 
   window.Native = {
@@ -577,7 +579,7 @@
     if (cloudState.running) return;
     cloudState = {
       running: true, done: false, added: 0, skipped: 0, failed: 0,
-      cloudTotal: 0, alreadyHave: 0, source: '', error: ''
+      cloudTotal: 0, alreadyHave: 0, source: '', error: '', totalTodo: 0
     };
     var idx = null, base = '', errs = [];
     var p = Promise.resolve();
@@ -645,24 +647,32 @@
         return id && (!have[id] || emIds[id]);
       }).slice(0, CLOUD_MAX_NEW);
       cloudState.skippedByHour = skippedByHour;
-      for (var i = 0; i < todo.length; i++) {
-        var id = todo[i], doc = null;
-        for (var k = 0; k < CLOUD_SOURCES.length && !doc; k++) {
+      cloudState.totalTodo = todo.length;
+      /* 并发 6 路拉取：顺序拉 240 条要两分钟，首次打开会长时间停在空列表。 */
+      var nextIdx = 0;
+      async function fetchWorker() {
+        while (nextIdx < todo.length) {
+          var id = todo[nextIdx++], doc = null;
+          for (var k = 0; k < CLOUD_SOURCES.length && !doc; k++) {
+            try {
+              var d = await cloudJson(CLOUD_SOURCES[k], 'records/' + encodeURIComponent(id) + '.json');
+              if (d && Array.isArray(d.rows)) doc = d;
+            } catch (e) {}
+          }
+          if (!doc) { cloudState.failed++; continue; }
+          var rec = cloudConvert(doc);
+          if (!rec) { cloudState.failed++; continue; }
           try {
-            var d = await cloudJson(CLOUD_SOURCES[k], 'records/' + encodeURIComponent(id) + '.json');
-            if (d && Array.isArray(d.rows)) doc = d;
-          } catch (e) {}
-        }
-        if (!doc) { cloudState.failed++; continue; }
-        var rec = cloudConvert(doc);
-        if (!rec) { cloudState.failed++; continue; }
-        try {
-          await dbPut(rec);
-          cloudState.added++;
-        } catch (e) {
-          cloudState.failed++;
+            await dbPut(rec);
+            cloudState.added++;
+          } catch (e) {
+            cloudState.failed++;
+          }
         }
       }
+      var workers = [];
+      for (var w = 0; w < Math.min(CLOUD_CONCURRENCY, todo.length); w++) workers.push(fetchWorker());
+      await Promise.all(workers);
       await loadAll(true);
     });
     p.catch(function (e) { cloudState.error = msgOf(e); }).then(function () {
@@ -843,7 +853,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="热榜">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="icon" href="/icon-192.png?v=13.8.9">
+<link rel="icon" href="/icon-192.png?v=13.9.9">
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   :root{
@@ -3524,6 +3534,249 @@ body.on-light #fnSetBtn{background:rgba(255,255,255,.92);color:#16202e;border-co
 
 
 
+
+/* ===== 综合排名工具：高频页 / 排名页 / 手机高频页共用 24h 页同一套综合算法与权重 ===== */
+(function () {
+  'use strict';
+  var KEY = 'fuyao_overall_weight';
+  function weight() {
+    var w = 0.7;
+    try {
+      var v = parseFloat(localStorage.getItem(KEY));
+      if (isFinite(v) && v > 0 && v < 1) w = v;
+    } catch (e) {}
+    return w;
+  }
+  function score(rank, emRank, w) {
+    var ht = rank != null && rank !== '' && isFinite(Number(rank));
+    var he = emRank != null && emRank !== '' && isFinite(Number(emRank));
+    if (!ht && !he) return Infinity;
+    if (ht && !he) return Number(rank);
+    if (!ht && he) return Number(emRank);
+    return Number(rank) * w + Number(emRank) * (1 - w);
+  }
+  function rowParts(row) {
+    if (!row) return null;
+    if (Array.isArray(row)) return { ticker: row[0] != null ? String(row[0]) : '', name: row[1] || '', rank: row[2], emRank: row[3] };
+    return { ticker: row.ticker != null ? String(row.ticker) : '', name: row.name || '', rank: row.rank, emRank: row.emRank };
+  }
+  /* rows 为同一档的并集（同花顺 rows + 东财独有 emExtra），返回 ticker -> 综合名次 */
+  function rankMap(rows, w) {
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var seen = {}, arr = [];
+    (rows || []).forEach(function (raw) {
+      var r = rowParts(raw);
+      if (!r || !r.ticker || seen[r.ticker]) return;
+      seen[r.ticker] = 1;
+      arr.push({ ticker: r.ticker, rank: r.rank, emRank: r.emRank, i: arr.length });
+    });
+    arr.sort(function (a, b) {
+      var d = score(a.rank, a.emRank, W) - score(b.rank, b.emRank, W);
+      return d || (a.i - b.i);
+    });
+    var m = {};
+    arr.forEach(function (o, i) { m[o.ticker] = i + 1; });
+    return m;
+  }
+  /* 给 series 每只股票补 overallRanks 数组（与 ranks/emRanks 对齐） */
+  function attach(series, rowsBySlot, w) {
+    if (!series || !rowsBySlot) return;
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var n = rowsBySlot.length;
+    var maps = new Array(n);
+    for (var i = 0; i < n; i++) maps[i] = rankMap(rowsBySlot[i], W);
+    for (var j = 0; j < series.length; j++) {
+      var s = series[j];
+      if (!s) continue;
+      if (!s.overallRanks || s.overallRanks.length !== n) {
+        s.overallRanks = new Array(n);
+        for (var k = 0; k < n; k++) s.overallRanks[k] = null;
+      }
+      for (var x = 0; x < n; x++) {
+        var v = maps[x][s.ticker];
+        s.overallRanks[x] = v == null ? null : v;
+      }
+    }
+  }
+  function label() {
+    var p = Math.round(weight() * 100);
+    return '综合（同花顺 ' + p + '% / 东财 ' + (100 - p) + '%）';
+  }
+
+  /* 综合按钮权重浮层：长按或右键「综合」打开，与 24h 页共用同一个权重键 */
+  var POP_ID = 'ovrSelPop';
+  var popEl = null, popChange = null, popPending = null, popTimer = null, popDismissBound = false;
+  function injectPopCss() {
+    if (document.getElementById('ovrSelPopCss')) return;
+    var s = document.createElement('style');
+    s.id = 'ovrSelPopCss';
+    s.textContent = [
+      '#ovrSelPop{position:fixed;z-index:100120;width:232px;padding:11px 12px 9px;border-radius:12px;background:rgba(16,23,34,.97);border:1px solid rgba(255,154,94,.26);box-shadow:0 16px 42px rgba(0,0,0,.5);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:none;color:#e6edf7;font-size:12px;user-select:none;-webkit-user-select:none;font-family:inherit;box-sizing:border-box}',
+      '#ovrSelPop.show{display:block}',
+      '#ovrSelPop .ovr-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px}',
+      '#ovrSelPop .ovr-name{font-size:11px;color:#8fa3c0;margin-right:3px;font-weight:500}',
+      '#ovrSelPop .ovr-w{font-weight:700;font-variant-numeric:tabular-nums;font-size:13px}',
+      '#ovrSelPop .ovr-w.ths{color:#ff9a5e}',
+      '#ovrSelPop .ovr-w.em{color:#5aa9ff}',
+      '#ovrSelPop .ovr-slider{position:relative;height:18px;margin:1px 0 7px}',
+      '#ovrSelPop .ovr-mix{position:absolute;left:0;right:0;top:6px;height:6px;border-radius:3px;overflow:hidden;display:flex;background:rgba(255,255,255,.08)}',
+      '#ovrSelPop .ovr-mix i{display:block;height:100%;background:linear-gradient(90deg,#ff9a5e,#ff7a2f)}',
+      '#ovrSelPop .ovr-mix b{display:block;height:100%;background:linear-gradient(90deg,#3f86d6,#5aa9ff)}',
+      '#ovrSelPop input[type=range]{-webkit-appearance:none;appearance:none;position:absolute;left:0;right:0;top:0;width:100%;height:18px;background:transparent;margin:0;outline:none;cursor:pointer}',
+      '#ovrSelPop input[type=range]::-webkit-slider-runnable-track{height:18px;background:transparent}',
+      '#ovrSelPop input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;margin-top:2px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:grab}',
+      '#ovrSelPop input[type=range]:active::-webkit-slider-thumb{cursor:grabbing}',
+      '#ovrSelPop input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;cursor:grab}',
+      '#ovrSelPop .ovr-foot{display:flex;justify-content:flex-end}',
+      '#ovrSelPop .ovr-reset{background:none;border:0;color:#8fa3c0;font-size:11px;cursor:pointer;font-family:inherit;padding:2px 0}',
+      '#ovrSelPop .ovr-reset:hover{color:#ff9a5e}',
+      'body.on-light #ovrSelPop{background:rgba(255,255,255,.98);border-color:rgba(0,0,0,.12);box-shadow:0 16px 42px rgba(15,30,50,.22);color:#16202e}',
+      'body.on-light #ovrSelPop .ovr-name,body.on-light #ovrSelPop .ovr-reset{color:#5b6f88}',
+      '#srcSeg button[data-src="overall"],#mfSrcSeg button[data-src="overall"]{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}'
+    ].join('');
+    (document.head || document.documentElement).appendChild(s);
+  }
+  function clampPct(v) {
+    var n = Math.round(Number(v) / 5) * 5;
+    if (!isFinite(n)) return 70;
+    return Math.min(95, Math.max(5, n));
+  }
+  function qPop(el, key) { return el.querySelector('[data-ovr="' + key + '"]'); }
+  function paintPop(el, pct) {
+    var p = clampPct(pct), a = 100 - p;
+    var ths = qPop(el, 'ths'), em = qPop(el, 'em');
+    var aBar = qPop(el, 'mixA'), bBar = qPop(el, 'mixB');
+    var range = el.querySelector('input[type=range]');
+    if (ths) ths.textContent = p + '%';
+    if (em) em.textContent = a + '%';
+    if (aBar) aBar.style.width = p + '%';
+    if (bBar) bBar.style.width = a + '%';
+    if (range && Number(range.value) !== p) range.value = p;
+  }
+  function buildPop() {
+    if (popEl) return popEl;
+    injectPopCss();
+    var d = document.createElement('div');
+    d.id = POP_ID;
+    d.setAttribute('role', 'dialog');
+    d.setAttribute('aria-label', '综合权重');
+    d.innerHTML =
+      '<div class="ovr-head">' +
+        '<span><span class="ovr-name">同花顺</span><span class="ovr-w ths" data-ovr="ths">70%</span></span>' +
+        '<span><span class="ovr-name">东财</span><span class="ovr-w em" data-ovr="em">30%</span></span>' +
+      '</div>' +
+      '<div class="ovr-slider"><div class="ovr-mix"><i data-ovr="mixA" style="width:70%"></i><b data-ovr="mixB" style="width:30%"></b></div>' +
+      '<input type="range" min="5" max="95" step="5" value="70" aria-label="综合权重（同花顺占比）"></div>' +
+      '<div class="ovr-foot"><button type="button" class="ovr-reset" data-ovr="reset">恢复默认</button></div>';
+    document.body.appendChild(d);
+    popEl = d;
+    var range = d.querySelector('input[type=range]');
+    d.addEventListener('input', function (e) {
+      if (!e.target || e.target !== range) return;
+      var p = clampPct(Number(range.value));
+      paintPop(d, p);
+      popPending = p;
+      clearTimeout(popTimer);
+      popTimer = setTimeout(flushPop, 120);
+    });
+    d.addEventListener('change', function (e) {
+      if (e.target && e.target === range) flushPop();
+    });
+    d.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var t = e.target && e.target.closest ? e.target.closest('[data-ovr="reset"]') : null;
+      if (t) { paintPop(d, 70); popPending = 70; flushPop(); }
+    });
+    d.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+    d.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    if (!popDismissBound) {
+      popDismissBound = true;
+      document.addEventListener('pointerdown', function (e) {
+        if (!popEl || !popEl.classList.contains('show')) return;
+        if (popEl.contains(e.target)) return;
+        closePop();
+      }, true);
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePop(); });
+      window.addEventListener('resize', closePop);
+      window.addEventListener('scroll', closePop, true);
+    }
+    return d;
+  }
+  function writeWeightPct(p) {
+    try { localStorage.setItem(KEY, String(p / 100)); } catch (e) {}
+    if (popChange) { try { popChange(p / 100); } catch (e) {} }
+    try { window.dispatchEvent(new CustomEvent('fuyao-overall-weight', { detail: { weight: p / 100 } })); } catch (e) {}
+  }
+  function flushPop() {
+    clearTimeout(popTimer); popTimer = null;
+    if (popPending == null) return;
+    var p = popPending; popPending = null;
+    writeWeightPct(p);
+  }
+  function closePop() {
+    if (popPending != null) flushPop();
+    if (popEl) popEl.classList.remove('show');
+    popChange = null;
+  }
+  function openPop(x, y, onChange) {
+    popChange = onChange || null;
+    popPending = null;
+    clearTimeout(popTimer); popTimer = null;
+    var el = buildPop();
+    var p = Math.round(weight() * 100);
+    paintPop(el, p);
+    el.classList.add('show');
+    var vw = window.innerWidth || 400, vh = window.innerHeight || 600;
+    var w = el.offsetWidth || 232, h = el.offsetHeight || 96;
+    var left = x - w / 2;
+    left = Math.max(10, Math.min(left, vw - w - 10));
+    var top = y + 12;
+    if (top + h > vh - 10) top = Math.max(10, y - h - 12);
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+  function bindWeightButton(btn, onChange) {
+    if (!btn || btn._fuyaoOvBound) return;
+    btn._fuyaoOvBound = true;
+    var timer = null, fired = false, sx = 0, sy = 0, resetTimer = null;
+    function openAt(x, y) {
+      fired = true;
+      openPop(x, y, onChange);
+      if (navigator.vibrate) { try { navigator.vibrate(10); } catch (e) {} }
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(function () { fired = false; }, 1200);
+    }
+    btn.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      if (timer) { clearTimeout(timer); timer = null; }
+      openAt(e.clientX, e.clientY);
+    });
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      sx = e.clientX; sy = e.clientY;
+      clearTimeout(timer);
+      timer = setTimeout(function () { timer = null; openAt(sx, sy); }, 420);
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (!timer) return;
+      if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) { clearTimeout(timer); timer = null; }
+    });
+    var stop = function () { if (timer) { clearTimeout(timer); timer = null; } };
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('pointerleave', stop);
+    /* 长按弹出后，松手产生的那次 click 不再切换口径 */
+    btn.addEventListener('click', function (e) {
+      if (!fired) return;
+      fired = false; clearTimeout(resetTimer);
+      e.preventDefault(); e.stopPropagation();
+    }, true);
+  }
+  window.FuyaoOverall = {
+    KEY: KEY, weight: weight, score: score, rankMap: rankMap, attach: attach, label: label,
+    bindWeightButton: bindWeightButton
+  };
+})();
 
 </script>
 <script>
@@ -7609,7 +7862,9 @@ else if(/\/tool\/[^/]*$/.test(p)){up=true;}
                     <div class="fn-set-row-d">把本机数据同步到云端 / 与电脑端同步</div>
                     <div class="set-actions">
                       <button type="button" id="cloudSyncBtn">立即同步</button>
+                      <button type="button" class="ghost" id="cloudPushBtn" style="display:none" title="把最近 24 小时本机缺失或东财残缺的记录上传到云端，并按同一规则清理全部历史同小时旧档，供手机同步">推送云端</button>
                       <button type="button" class="ghost" id="cloudSyncPc">与电脑同步</button>
+                      <button type="button" class="ghost" id="restoreDelBtn" style="display:none" title="清空删除记录，让之前删过的档位可以被重新同步回来">恢复已删除记录</button>
                     </div>
                     <div class="msg" id="cloudMsg"></div>
                     <div class="hint" id="lanAddrBox" style="display:none;line-height:1.9"></div>
@@ -7667,6 +7922,7 @@ else if(/\/tool\/[^/]*$/.test(p)){up=true;}
                   <div class="fn-set-row-main">
                     <div class="fn-set-row-t">通达信分时导入</div>
                     <div class="fn-set-row-d">从通达信 vipdoc 目录导入历史 1 分钟分时</div>
+                    <div class="fn-set-row-d" id="minHealth" style="margin-top:6px;color:#6b7280">本地分时覆盖：读取中…</div>
                     <div class="fn-set-field" style="margin-top:8px"><label class="fn-set-row-t" for="minPath">通达信目录</label><input id="minPath" type="text" placeholder="D:\m\TDX\vipdoc" autocomplete="off" style="width:100%;margin-top:6px"></div>
                     <div class="fn-set-row" id="minAutoRow" style="padding:10px 0 0;border:none;min-height:0;justify-content:space-between">
                       <label for="minAutoToggle" class="auto-lbl" style="width:auto;flex:1 1 auto;font-size:12.5px;color:#374151;cursor:pointer">每日自动导入</label>
@@ -7844,7 +8100,7 @@ else if(/\/tool\/[^/]*$/.test(p)){up=true;}
   </header>
   <div class="panel mf-controls">
     <div class="mf-row mf-src-row">
-      <div class="seg" id="mfSrcSeg"><button type="button" data-src="ths">同花顺</button><button type="button" data-src="em">东财</button></div>
+      <div class="seg" id="mfSrcSeg"><button type="button" data-src="ths">同花顺</button><button type="button" data-src="em">东财</button><button type="button" data-src="overall">综合</button></div>
       <span class="mf-note" id="mfNote">上榜=进前20名 · 前10名次数另计</span>
     </div>
     <div class="mf-row mf-range-row">
@@ -8101,7 +8357,7 @@ async function loadStatus() {
   $('keyPanel').style.display = s.configured ? 'none' : 'block';
   // 徽标显示「页面版本」：更新提示与云端 version.js 比对的就是它，
   // 若取服务端运行时版本，旧进程未重启时会永远误判为有新版本。
-  var _pv = (typeof APP_VERSION !== 'undefined' && APP_VERSION) || '13.8.9';
+  var _pv = (typeof APP_VERSION !== 'undefined' && APP_VERSION) || '13.9.9';
   $('verBadge').textContent = 'v' + _pv;
   $('verBadge').title = '页面 v' + _pv + ' · 服务端 v' + (s.version || '未知');
   $('footerInfo').innerHTML = window.innerWidth < 700
@@ -8498,6 +8754,22 @@ function setOverallWeight(pct) {
   const box = $('latestTable');
   if (box && tableRows && tableRows.length) box.innerHTML = renderCurrentTable();
 }
+/* 高频页/排名页（iframe 或手机高频页）长按「综合」改权重时，24h 页同步更新 */
+function applyExternalOverallWeight(w) {
+  if (!(isFinite(w) && w > 0 && w < 1)) return;
+  if (Math.abs(overallCfg.ths - w) < 1e-9) return;
+  overallCfg.ths = w;
+  if (ovrPopEl) syncOvrPop();
+  const box = $('latestTable');
+  if (box && tableRows && tableRows.length) box.innerHTML = renderCurrentTable();
+}
+window.addEventListener('storage', function (e) {
+  if (e.key !== OVERALL_KEY) return;
+  applyExternalOverallWeight(parseFloat(e.newValue));
+});
+window.addEventListener('fuyao-overall-weight', function (e) {
+  applyExternalOverallWeight(e && e.detail ? Number(e.detail.weight) : NaN);
+});
 function openOvrPop(x, y) {
   const el = buildOvrPop();
   syncOvrPop();
@@ -9009,7 +9281,7 @@ function cloudSay(text, isErr) {
   el.className = 'msg' + (isErr ? ' err' : '');
 }
 function cloudSourceName(u) {
-  return !u ? '' : (u.indexOf('jsdelivr') >= 0 ? 'jsDelivr' : 'GitHub Pages');
+  return !u ? '' : (u.indexOf('jsdelivr') >= 0 ? 'jsDelivr' : (u.indexOf('raw.githubusercontent') >= 0 || u.indexOf('github.com') >= 0 ? 'GitHub Raw' : 'GitHub Pages'));
 }
 async function runCloudSync() {
   const btn = $('cloudSyncBtn');
@@ -9021,16 +9293,20 @@ async function runCloudSync() {
     if (NATIVE && NATIVE.cloudSync) {
       NATIVE.cloudSync();
       const t0 = Date.now();
-      while (Date.now() - t0 < 180000) {
+      while (Date.now() - t0 < 600000) {
         await new Promise((done) => setTimeout(done, 900));
         let s = null;
         try { s = JSON.parse(NATIVE.cloudSyncStatus()); } catch (e) {}
         if (!s) continue;
-        if (s.running) { cloudSay('同步中… 已新增 ' + (s.added || 0) + ' 条'); continue; }
+        if (s.running) {
+          const d = s.processed || 0, t = s.total || 0;
+          cloudSay('同步中… ' + (t ? '已处理 ' + d + ' / ' + t + ' 条，' : '') + '已新增 ' + (s.added || 0) + ' 条' + (s.failed ? '，失败 ' + s.failed + ' 条' : ''));
+          continue;
+        }
         r = s;
         break;
       }
-      if (!r) r = { error: '同步超时（3 分钟），请检查网络后重试' };
+      if (!r) r = { error: '同步超时（10 分钟），请检查网络后重试' };
     } else {
       r = await j('/api/cloud/sync', { method: 'POST' });
     }
@@ -9068,8 +9344,12 @@ async function runCloudSync() {
       } else if (lim.ok === false && lim.error) {
         limText = '；时点连板快照同步失败：' + lim.error;
       }
+      const tomb = r.tombBlocked || 0;
       // 本地已完整覆盖云端：按「去重后的小时点」判定，避免把同小时已有误报成“未同步”
-      if (!added && !skipped && !failed && total && uniqueTotal && covered >= uniqueTotal) {
+      if (tomb > 0) {
+        refreshTombBtn();
+        cloudSay('有 ' + tomb + ' 条记录之前在本机被删除过，同步已跳过。点「恢复已删除记录」清空删除墓碑后，再点「立即同步」即可拉回；现有 ' + have + ' 条记录不受影响。');
+      } else if (!added && !skipped && !failed && total && uniqueTotal && covered >= uniqueTotal) {
         cloudSay('本机已覆盖云端全部 ' + uniqueTotal + ' 个小时点' + src + '：云端 ' + total + ' 条按小时去重 ' + dedup + ' 条后，本机已有同一条记录 ' + have + ' 条' +
           (skipHour ? '、同小时已有记录 ' + skipHour + ' 条' : '') + '（不重复下载）' + limText +
           '。如某页仍无数据，属该页独立数据源，请在该页单独抓取。');
@@ -9087,7 +9367,69 @@ async function runCloudSync() {
     btn.disabled = false;
   }
 }
+async function runCloudPush() {
+  const btn = $('cloudPushBtn');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  cloudSay('正在把本机记录推送到云端…');
+  try {
+    const r = await j('/api/cloud/push', { method: 'POST' });
+    if (!r) cloudSay('没有拿到推送结果', true);
+    else if (r.busy) cloudSay(r.message || '正在推送云端，请稍后再点');
+    else if (r.ok === false || r.error) cloudSay('推送失败：' + (r.error || '未知错误'), true);
+    else {
+      const list = Array.isArray(r.pushed) ? r.pushed : [];
+      const n = r.pushedCount || list.length || 0;
+      const cleaned = r.removedCount || 0;
+      if (!n && !cleaned) {
+        cloudSay('本机最近 24 小时记录云端都已完整，无需推送（检查 ' + (r.checked || 0) + ' 条）');
+      } else if (!n && cleaned) {
+        cloudSay('云端已清理同小时旧档 ' + cleaned + ' 条，保留离整点最近的记录。手机等 1~2 分钟后再点「立即同步」即可。');
+      } else {
+        const names = list.slice(0, 8).map((x) => String((x && x.id) || x).slice(5).replace('_', ' ')).join('、');
+        const more = list.length > 8 ? ' 等 ' + list.length + ' 条' : '';
+        const lim = Array.isArray(r.limitAdded) && r.limitAdded.length ? '，附带 ' + r.limitAdded.length + ' 份时点连板快照' : '';
+        const cleanTxt = cleaned ? '，并清理同小时旧档 ' + cleaned + ' 条' : '';
+        cloudSay('已推送 ' + n + ' 条到云端：' + names + more + lim + cleanTxt + '。手机等 1~2 分钟后再点「立即同步」即可看到。');
+      }
+    }
+    try { loadLatest(); loadRecords(true); } catch (e) {}
+  } catch (e) {
+    cloudSay('推送失败：' + (e && e.message ? e.message : e), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
 if ($('cloudSyncBtn')) $('cloudSyncBtn').addEventListener('click', runCloudSync);
+function refreshTombBtn() {
+  const b = $('restoreDelBtn');
+  if (!b) return;
+  if (!NATIVE || !NATIVE.listDeleted) { b.style.display = 'none'; return; }
+  try {
+    const r = JSON.parse(NATIVE.listDeleted());
+    const n = (r && r.count) || 0;
+    if (n > 0) { b.style.display = ''; b.textContent = '恢复已删除记录（' + n + ' 条）'; }
+    else b.style.display = 'none';
+  } catch (e) { b.style.display = 'none'; }
+}
+if ($('restoreDelBtn')) {
+  $('restoreDelBtn').addEventListener('click', () => {
+    if (!NATIVE || !NATIVE.clearDeleted) return;
+    let r = null;
+    try { r = JSON.parse(NATIVE.clearDeleted('[]')); } catch (e) {}
+    cloudSay('已清除删除记录' + (r ? '（剩余 ' + (r.count || 0) + ' 条）' : '') + '，再点「立即同步」或「与电脑同步」即可重新拉回。');
+    refreshTombBtn();
+  });
+  try { refreshTombBtn(); } catch (e) {}
+}
+if ($('cloudPushBtn')) {
+  if (NATIVE) {
+    $('cloudPushBtn').style.display = 'none';
+  } else {
+    $('cloudPushBtn').style.display = '';
+    $('cloudPushBtn').addEventListener('click', runCloudPush);
+  }
+}
 if ($('cloudSyncPc')) {
   if (NATIVE && NATIVE.syncPc) $('cloudSyncPc').addEventListener('click', () => NATIVE.syncPc());
   else $('cloudSyncPc').style.display = 'none';
@@ -9169,7 +9511,7 @@ if (NATIVE) {
     $('setMsg').textContent = '';
     let st = {};
     try { st = JSON.parse(NATIVE.stats() || '{}'); } catch (e) {}
-    const appVer = (typeof APP_VERSION !== 'undefined' && APP_VERSION) || '13.8.9';
+    const appVer = (typeof APP_VERSION !== 'undefined' && APP_VERSION) || '13.9.9';
     $('setInfo').textContent = '本机记录 ' + (st.total || 0) + ' 条 · 占用 ' + (st.sizeKb || 0) + ' KB · 版本 v' + appVer;
     if (window.__setShowPane) window.__setShowPane('conn');
     if ($('setUserVer')) $('setUserVer').textContent = '本地数据 · v' + appVer;
@@ -9379,7 +9721,7 @@ if (!NATIVE) {
     try {
       if (!/^https?:$/.test(location.protocol) || /\.github\.io$/i.test(location.hostname)) return;
     } catch (e) { return; }
-    const inp = $('minPath'), btn = $('minImportBtn'), minMsgEl = $('minMsg'), forceEl = $('minForce');
+    const inp = $('minPath'), btn = $('minImportBtn'), minMsgEl = $('minMsg'), forceEl = $('minForce'), healthEl = $('minHealth');
     const autoEl = $('minAutoToggle'), autoMsgEl = $('minAutoMsg');
     let pollTimer = null, autoBusy = false;
     const setM = (t, k) => { if (minMsgEl) { minMsgEl.textContent = t || ''; minMsgEl.className = 'msg' + (k ? ' ' + k : ''); } };
@@ -9391,11 +9733,29 @@ if (!NATIVE) {
       if (a.path && !inp.value) inp.value = a.path;
       if (a.error) { setA('自动导入失败：' + a.error, 'err'); return; }
       if (!a.enabled) { setA(''); return; }
-      if (a.lastAt && a.lastDate) {
-        setA('已开启 · 最新 ' + fmtD(a.lastDate) + (a.lastWritten ? ' · 上次新增 ' + a.lastWritten + ' 日' : ''), 'ok');
+      // 通达信没下载新数据时由「在线补齐」接着往后补，最新日期取两者里更晚的那个
+      const online = a.onlineDate && a.onlineDate > (a.lastDate || '') ? a.onlineDate : '';
+      const latestDate = online || a.lastDate;
+      const written = online ? a.onlineWritten : a.lastWritten;
+      if ((a.lastAt || a.onlineAt) && latestDate) {
+        setA('已开启 · 最新 ' + fmtD(latestDate) + (written ? ' · 上次新增 ' + written + ' 日' : '') + (a.onlineError ? ' · 在线补充失败：' + a.onlineError : ''), a.onlineError ? 'err' : 'ok');
+      } else if (a.onlineError) {
+        setA('已开启 · 在线补充失败：' + a.onlineError, 'err');
       } else {
         setA('已开启 · 等待检测', '');
       }
+    };
+    const renderCov = (cov) => {
+      if (!healthEl || !cov) return;
+      if (!cov.days) { healthEl.textContent = '本地分时覆盖：暂无缓存'; return; }
+      let t = '本地分时覆盖：' + fmtD(cov.earliest) + '～' + fmtD(cov.latest) + ' · 共 ' + cov.days + ' 个交易日';
+      if (cov.missingCount) {
+        const sample = (cov.missing || []).slice(-3).map(fmtD).join('、');
+        t += ' · 工作日缺 ' + cov.missingCount + ' 天' + (sample ? '（' + sample + '）' : '') + '，点下方「开始导入」补齐';
+      } else {
+        t += ' · 无缺口';
+      }
+      healthEl.textContent = t;
     };
     const renderSt = (st) => {
       if (!st || st.ok === false) return false;
@@ -9417,6 +9777,7 @@ if (!NATIVE) {
       pollTimer = null;
       const st = await j('/api/minute/import/status');
       if (!st || !st.ok || typeof st.total !== 'number') { box.style.display = 'none'; return; }
+      if (st.coverage) renderCov(st.coverage);
       if (st.auto) renderAuto(st.auto);
       if (renderSt(st)) pollTimer = setTimeout(pollMin, 800);
     }
@@ -9472,20 +9833,28 @@ if (!NATIVE) {
   /* USB 数据线：没有可用 Wi-Fi（校园网客户端隔离）时，让手机走数据线连电脑。
      两条路：① 手机开「USB 网络共享」，电脑多一个 192.168.42.x 网卡；
              ② 电脑有 adb，一键 reverse，手机直接连 127.0.0.1:8790。 */
-  function loadUsb() {
+  function loadUsb(manual) {
     const box = $('usbBox');
     if (!box) return;
     box.style.display = 'block';
     const info = $('usbInfo');
     const btn = $('usbAdb');
+    const checkBtn = $('usbCheck');
+    const checkTxt = checkBtn ? checkBtn.textContent : '';
+    if (checkBtn) { checkBtn.disabled = true; checkBtn.textContent = '检测中…'; }
+    const done = () => { if (checkBtn) { checkBtn.disabled = false; checkBtn.textContent = checkTxt || '检测 USB'; } };
     info.textContent = '读取中…';
     j('/api/usb').then((r) => {
-      if (!r || r.ok === false) { fallbackUsb(info, btn); return; }
+      if (!r || r.ok === false) {
+        fallbackUsb(info, btn).then(done);
+        if (manual) msg($('usbMsg'), '旧版服务不支持 USB 检测，请点「重启服务」后再试', 'err');
+        return;
+      }
       const lines = [];
       if (r.tethered && r.tethered.length) {
         lines.push('✅ USB 网络共享：<code style="user-select:all">' + esc(r.url) + '</code>');
       } else if (r.phone && r.phone.connected) {
-        lines.push('USB：已插线（' + esc(r.phone.model) + '）· 未开「USB 网络共享」');
+        lines.push('USB：已插线（' + esc(r.phone.model) + '）' + (r.adb ? '' : ' · 未找到 adb，无法直连') + ' · 未开「USB 网络共享」');
       } else {
         lines.push('USB：未连接');
       }
@@ -9493,18 +9862,30 @@ if (!NATIVE) {
         lines.push('✅ USB 直连：已就绪，手机菜单点「USB 同步」即可');
       } else if (r.adb && r.devices && r.devices.length) {
         lines.push('adb：在线 ' + r.devices.length + ' 台（等手机授权）');
+      } else if (r.adb) {
+        lines.push('adb：已找到，' + (r.phone && r.phone.connected ? '等待手机开启「USB 调试」并点允许' : '插线并开启「USB 调试」后可直连'));
       }
       info.innerHTML = lines.join('<br>');
       if (btn) btn.style.display = r.adb ? '' : 'none';
       if ($('srvRestart')) $('srvRestart').style.display = '';
-    }).catch(() => { fallbackUsb(info, btn); });
+      done();
+      if (manual) {
+        if (r.direct) msg($('usbMsg'), '✔ 已识别 USB 直连，手机菜单点「USB 同步」即可', 'ok');
+        else if (r.tethered && r.tethered.length) msg($('usbMsg'), '✔ 已识别 USB 网络共享：' + r.url, 'ok');
+        else if (r.phone && r.phone.connected) msg($('usbMsg'), r.adb ? '已插线（' + r.phone.model + '），请在手机开启「USB 调试」并点允许' : '已插线，但电脑端未找到 adb；请点「重启服务」刷新', 'err');
+        else msg($('usbMsg'), '未检测到手机：请换支持数据传输的数据线，并在手机开启「USB 调试」', 'err');
+      }
+    }).catch(() => {
+      fallbackUsb(info, btn).then(done);
+      if (manual) msg($('usbMsg'), '检测失败：本机服务无响应，可点「重启服务」后重试', 'err');
+    });
   }
 
   /* 服务还是旧版本（没有 /api/usb）：用 /api/lan 的地址列表兜底，功能不至于像坏的 */
   function fallbackUsb(info, btn) {
     if (btn) btn.style.display = 'none';
     if ($('srvRestart')) $('srvRestart').style.display = 'none';
-    j('/api/lan').then((r) => {
+    return j('/api/lan').then((r) => {
       const all = (r && r.altUrls) || [];
       const usb = all.filter((u) => /\/\/192\.168\.42\./.test(u));
       if (usb.length) {
@@ -9512,11 +9893,11 @@ if (!NATIVE) {
       } else {
         info.textContent = 'USB：未连接';
       }
-    });
+    }).catch(() => { info.textContent = 'USB：检测失败（服务无响应）'; });
   }
 
   const usbCheck = $('usbCheck');
-  if (usbCheck) usbCheck.addEventListener('click', loadUsb);
+  if (usbCheck) usbCheck.addEventListener('click', () => loadUsb(true));
 
   const usbAdb = $('usbAdb');
   if (usbAdb) usbAdb.addEventListener('click', () => {
@@ -10421,8 +10802,7 @@ else setTimeout(bootData, 30);
 <script src="shared-sync.js"></script>
 
 <script src="update-check.js"></script>
-<script src="shared-notice.js"></script>
-<script src="shared-support.js"></script>
+<script src="shared-notice.js"></script><script src="shared-support.js"></script>
 <script src="mobile-freq.js"></script>
 <script>
 /* 手机端把「设置」移到操作栏「高频」右侧：覆盖 → 高频 → 设置，桌面端保持在导航条。
@@ -10477,7 +10857,7 @@ else setTimeout(bootData, 30);
       if (s0 && s0.running) return;
       localStorage.setItem('fuyao.autoSyncAt', String(Date.now()));
       var first = !(st && st.total > 0);
-      tip(first ? '首次打开，正在从云端同步历史数据…（约 30–60 秒）' : '正在检查云端新数据…', true);
+      tip(first ? '首次打开，正在从云端同步历史数据…（约 20–40 秒）' : '正在检查云端新数据…', true);
       var b = document.getElementById('cloudSyncBtn');
       if (b) b.click(); else N.cloudSync();
       var t0 = Date.now();
@@ -10493,6 +10873,9 @@ else setTimeout(bootData, 30);
             } else {
               tip('已是最新（云端共 ' + (s.cloudTotal || 0) + ' 条）');
             }
+          } else if (s && s.running) {
+            var doneN = (s.added || 0) + (s.failed || 0);
+            if (s.totalTodo) tip('云端同步中… 已拉取 ' + doneN + ' / ' + s.totalTodo + ' 档', true);
           } else if (Date.now() - t0 > 180000) {
             clearInterval(timer);
             tip('云端同步超时，可到「设置」手动重试');
