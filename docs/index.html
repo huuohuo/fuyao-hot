@@ -10850,9 +10850,10 @@ else setTimeout(bootData, 30);
     try {
       var N = window.Native;
       if (!N || !N.stats || !N.cloudSync) return;
-      var last = +(localStorage.getItem('fuyao.autoSyncAt') || 0);
-      if (!force && Date.now() - last < EVERY) return;
       var st = JSON.parse(N.stats() || '{}');
+      var last = +(localStorage.getItem('fuyao.autoSyncAt') || 0);
+      /* 本地不足 240 条（首次打开或旧缓存只有几条）不受 10 分钟冷却限制，刷新后立即补同步。 */
+      if (!force && Date.now() - last < EVERY && st && st.total >= 240) return;
       var s0 = JSON.parse(N.cloudSyncStatus() || '{}');
       if (s0 && s0.running) return;
       localStorage.setItem('fuyao.autoSyncAt', String(Date.now()));
