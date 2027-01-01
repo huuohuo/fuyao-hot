@@ -14,7 +14,7 @@
   var API_SNAP = '/api/a-share/prices/snapshot';
   var API_HIST = '/api/a-share/prices/historical';
   var HOT_HEADER = ['排名', '股票代码', '股票名称', '现价', '当时涨幅(%)', '热度', '交易所', '抓取时间'];
-  var VERSION = '13.8.9';
+  var VERSION = '13.9.9';
 
   var origFetch = window.fetch ? window.fetch.bind(window) : null;
 
@@ -58,13 +58,15 @@
     'https://cdn.jsdelivr.net/gh/huuohuo/fuyao-hot@main/docs',
     'https://gcore.jsdelivr.net/gh/huuohuo/fuyao-hot@main/docs'
   ];
-  var CLOUD_MAX_NEW = 120;
+  /* 近 7 天整点共 167～168 格，一次同步取 240 条（约 10 天）才能把 7 天覆盖率一次补齐；旧值 120 会只到 71%。 */
+  var CLOUD_MAX_NEW = 240;
+  var CLOUD_CONCURRENCY = 6;
   /* 东财 em 列补全：em 是 2026-12-04 15:00 才上线的，老版本同步的记录缺 emRank 字段。
      升级后对最近 EM_BACKFILL_LEN 条缺 emRank 的记录强制重下；新 cloudConvert 会写入该字段，不会死循环。 */
   var EM_BACKFILL_LEN = 72;
   var cloudState = {
     running: false, done: false, added: 0, skipped: 0, failed: 0,
-    cloudTotal: 0, alreadyHave: 0, source: '', error: ''
+    cloudTotal: 0, alreadyHave: 0, source: '', error: '', totalTodo: 0
   };
 
   window.Native = {
@@ -577,7 +579,7 @@
     if (cloudState.running) return;
     cloudState = {
       running: true, done: false, added: 0, skipped: 0, failed: 0,
-      cloudTotal: 0, alreadyHave: 0, source: '', error: ''
+      cloudTotal: 0, alreadyHave: 0, source: '', error: '', totalTodo: 0
     };
     var idx = null, base = '', errs = [];
     var p = Promise.resolve();
@@ -645,24 +647,32 @@
         return id && (!have[id] || emIds[id]);
       }).slice(0, CLOUD_MAX_NEW);
       cloudState.skippedByHour = skippedByHour;
-      for (var i = 0; i < todo.length; i++) {
-        var id = todo[i], doc = null;
-        for (var k = 0; k < CLOUD_SOURCES.length && !doc; k++) {
+      cloudState.totalTodo = todo.length;
+      /* 并发 6 路拉取：顺序拉 240 条要两分钟，首次打开会长时间停在空列表。 */
+      var nextIdx = 0;
+      async function fetchWorker() {
+        while (nextIdx < todo.length) {
+          var id = todo[nextIdx++], doc = null;
+          for (var k = 0; k < CLOUD_SOURCES.length && !doc; k++) {
+            try {
+              var d = await cloudJson(CLOUD_SOURCES[k], 'records/' + encodeURIComponent(id) + '.json');
+              if (d && Array.isArray(d.rows)) doc = d;
+            } catch (e) {}
+          }
+          if (!doc) { cloudState.failed++; continue; }
+          var rec = cloudConvert(doc);
+          if (!rec) { cloudState.failed++; continue; }
           try {
-            var d = await cloudJson(CLOUD_SOURCES[k], 'records/' + encodeURIComponent(id) + '.json');
-            if (d && Array.isArray(d.rows)) doc = d;
-          } catch (e) {}
-        }
-        if (!doc) { cloudState.failed++; continue; }
-        var rec = cloudConvert(doc);
-        if (!rec) { cloudState.failed++; continue; }
-        try {
-          await dbPut(rec);
-          cloudState.added++;
-        } catch (e) {
-          cloudState.failed++;
+            await dbPut(rec);
+            cloudState.added++;
+          } catch (e) {
+            cloudState.failed++;
+          }
         }
       }
+      var workers = [];
+      for (var w = 0; w < Math.min(CLOUD_CONCURRENCY, todo.length); w++) workers.push(fetchWorker());
+      await Promise.all(workers);
       await loadAll(true);
     });
     p.catch(function (e) { cloudState.error = msgOf(e); }).then(function () {
@@ -767,7 +777,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="热榜">
-<link rel="icon" href="/icon-192.png?v=13.8.9">
+<link rel="icon" href="/icon-192.png?v=13.9.9">
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   :root{
@@ -2830,6 +2840,249 @@ body.on-light #fnSetBtn{background:rgba(255,255,255,.92);color:#16202e;border-co
 
 
 
+
+/* ===== 综合排名工具：高频页 / 排名页 / 手机高频页共用 24h 页同一套综合算法与权重 ===== */
+(function () {
+  'use strict';
+  var KEY = 'fuyao_overall_weight';
+  function weight() {
+    var w = 0.7;
+    try {
+      var v = parseFloat(localStorage.getItem(KEY));
+      if (isFinite(v) && v > 0 && v < 1) w = v;
+    } catch (e) {}
+    return w;
+  }
+  function score(rank, emRank, w) {
+    var ht = rank != null && rank !== '' && isFinite(Number(rank));
+    var he = emRank != null && emRank !== '' && isFinite(Number(emRank));
+    if (!ht && !he) return Infinity;
+    if (ht && !he) return Number(rank);
+    if (!ht && he) return Number(emRank);
+    return Number(rank) * w + Number(emRank) * (1 - w);
+  }
+  function rowParts(row) {
+    if (!row) return null;
+    if (Array.isArray(row)) return { ticker: row[0] != null ? String(row[0]) : '', name: row[1] || '', rank: row[2], emRank: row[3] };
+    return { ticker: row.ticker != null ? String(row.ticker) : '', name: row.name || '', rank: row.rank, emRank: row.emRank };
+  }
+  /* rows 为同一档的并集（同花顺 rows + 东财独有 emExtra），返回 ticker -> 综合名次 */
+  function rankMap(rows, w) {
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var seen = {}, arr = [];
+    (rows || []).forEach(function (raw) {
+      var r = rowParts(raw);
+      if (!r || !r.ticker || seen[r.ticker]) return;
+      seen[r.ticker] = 1;
+      arr.push({ ticker: r.ticker, rank: r.rank, emRank: r.emRank, i: arr.length });
+    });
+    arr.sort(function (a, b) {
+      var d = score(a.rank, a.emRank, W) - score(b.rank, b.emRank, W);
+      return d || (a.i - b.i);
+    });
+    var m = {};
+    arr.forEach(function (o, i) { m[o.ticker] = i + 1; });
+    return m;
+  }
+  /* 给 series 每只股票补 overallRanks 数组（与 ranks/emRanks 对齐） */
+  function attach(series, rowsBySlot, w) {
+    if (!series || !rowsBySlot) return;
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var n = rowsBySlot.length;
+    var maps = new Array(n);
+    for (var i = 0; i < n; i++) maps[i] = rankMap(rowsBySlot[i], W);
+    for (var j = 0; j < series.length; j++) {
+      var s = series[j];
+      if (!s) continue;
+      if (!s.overallRanks || s.overallRanks.length !== n) {
+        s.overallRanks = new Array(n);
+        for (var k = 0; k < n; k++) s.overallRanks[k] = null;
+      }
+      for (var x = 0; x < n; x++) {
+        var v = maps[x][s.ticker];
+        s.overallRanks[x] = v == null ? null : v;
+      }
+    }
+  }
+  function label() {
+    var p = Math.round(weight() * 100);
+    return '综合（同花顺 ' + p + '% / 东财 ' + (100 - p) + '%）';
+  }
+
+  /* 综合按钮权重浮层：长按或右键「综合」打开，与 24h 页共用同一个权重键 */
+  var POP_ID = 'ovrSelPop';
+  var popEl = null, popChange = null, popPending = null, popTimer = null, popDismissBound = false;
+  function injectPopCss() {
+    if (document.getElementById('ovrSelPopCss')) return;
+    var s = document.createElement('style');
+    s.id = 'ovrSelPopCss';
+    s.textContent = [
+      '#ovrSelPop{position:fixed;z-index:100120;width:232px;padding:11px 12px 9px;border-radius:12px;background:rgba(16,23,34,.97);border:1px solid rgba(255,154,94,.26);box-shadow:0 16px 42px rgba(0,0,0,.5);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:none;color:#e6edf7;font-size:12px;user-select:none;-webkit-user-select:none;font-family:inherit;box-sizing:border-box}',
+      '#ovrSelPop.show{display:block}',
+      '#ovrSelPop .ovr-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px}',
+      '#ovrSelPop .ovr-name{font-size:11px;color:#8fa3c0;margin-right:3px;font-weight:500}',
+      '#ovrSelPop .ovr-w{font-weight:700;font-variant-numeric:tabular-nums;font-size:13px}',
+      '#ovrSelPop .ovr-w.ths{color:#ff9a5e}',
+      '#ovrSelPop .ovr-w.em{color:#5aa9ff}',
+      '#ovrSelPop .ovr-slider{position:relative;height:18px;margin:1px 0 7px}',
+      '#ovrSelPop .ovr-mix{position:absolute;left:0;right:0;top:6px;height:6px;border-radius:3px;overflow:hidden;display:flex;background:rgba(255,255,255,.08)}',
+      '#ovrSelPop .ovr-mix i{display:block;height:100%;background:linear-gradient(90deg,#ff9a5e,#ff7a2f)}',
+      '#ovrSelPop .ovr-mix b{display:block;height:100%;background:linear-gradient(90deg,#3f86d6,#5aa9ff)}',
+      '#ovrSelPop input[type=range]{-webkit-appearance:none;appearance:none;position:absolute;left:0;right:0;top:0;width:100%;height:18px;background:transparent;margin:0;outline:none;cursor:pointer}',
+      '#ovrSelPop input[type=range]::-webkit-slider-runnable-track{height:18px;background:transparent}',
+      '#ovrSelPop input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;margin-top:2px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:grab}',
+      '#ovrSelPop input[type=range]:active::-webkit-slider-thumb{cursor:grabbing}',
+      '#ovrSelPop input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;cursor:grab}',
+      '#ovrSelPop .ovr-foot{display:flex;justify-content:flex-end}',
+      '#ovrSelPop .ovr-reset{background:none;border:0;color:#8fa3c0;font-size:11px;cursor:pointer;font-family:inherit;padding:2px 0}',
+      '#ovrSelPop .ovr-reset:hover{color:#ff9a5e}',
+      'body.on-light #ovrSelPop{background:rgba(255,255,255,.98);border-color:rgba(0,0,0,.12);box-shadow:0 16px 42px rgba(15,30,50,.22);color:#16202e}',
+      'body.on-light #ovrSelPop .ovr-name,body.on-light #ovrSelPop .ovr-reset{color:#5b6f88}',
+      '#srcSeg button[data-src="overall"],#mfSrcSeg button[data-src="overall"]{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}'
+    ].join('');
+    (document.head || document.documentElement).appendChild(s);
+  }
+  function clampPct(v) {
+    var n = Math.round(Number(v) / 5) * 5;
+    if (!isFinite(n)) return 70;
+    return Math.min(95, Math.max(5, n));
+  }
+  function qPop(el, key) { return el.querySelector('[data-ovr="' + key + '"]'); }
+  function paintPop(el, pct) {
+    var p = clampPct(pct), a = 100 - p;
+    var ths = qPop(el, 'ths'), em = qPop(el, 'em');
+    var aBar = qPop(el, 'mixA'), bBar = qPop(el, 'mixB');
+    var range = el.querySelector('input[type=range]');
+    if (ths) ths.textContent = p + '%';
+    if (em) em.textContent = a + '%';
+    if (aBar) aBar.style.width = p + '%';
+    if (bBar) bBar.style.width = a + '%';
+    if (range && Number(range.value) !== p) range.value = p;
+  }
+  function buildPop() {
+    if (popEl) return popEl;
+    injectPopCss();
+    var d = document.createElement('div');
+    d.id = POP_ID;
+    d.setAttribute('role', 'dialog');
+    d.setAttribute('aria-label', '综合权重');
+    d.innerHTML =
+      '<div class="ovr-head">' +
+        '<span><span class="ovr-name">同花顺</span><span class="ovr-w ths" data-ovr="ths">70%</span></span>' +
+        '<span><span class="ovr-name">东财</span><span class="ovr-w em" data-ovr="em">30%</span></span>' +
+      '</div>' +
+      '<div class="ovr-slider"><div class="ovr-mix"><i data-ovr="mixA" style="width:70%"></i><b data-ovr="mixB" style="width:30%"></b></div>' +
+      '<input type="range" min="5" max="95" step="5" value="70" aria-label="综合权重（同花顺占比）"></div>' +
+      '<div class="ovr-foot"><button type="button" class="ovr-reset" data-ovr="reset">恢复默认</button></div>';
+    document.body.appendChild(d);
+    popEl = d;
+    var range = d.querySelector('input[type=range]');
+    d.addEventListener('input', function (e) {
+      if (!e.target || e.target !== range) return;
+      var p = clampPct(Number(range.value));
+      paintPop(d, p);
+      popPending = p;
+      clearTimeout(popTimer);
+      popTimer = setTimeout(flushPop, 120);
+    });
+    d.addEventListener('change', function (e) {
+      if (e.target && e.target === range) flushPop();
+    });
+    d.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var t = e.target && e.target.closest ? e.target.closest('[data-ovr="reset"]') : null;
+      if (t) { paintPop(d, 70); popPending = 70; flushPop(); }
+    });
+    d.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+    d.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    if (!popDismissBound) {
+      popDismissBound = true;
+      document.addEventListener('pointerdown', function (e) {
+        if (!popEl || !popEl.classList.contains('show')) return;
+        if (popEl.contains(e.target)) return;
+        closePop();
+      }, true);
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePop(); });
+      window.addEventListener('resize', closePop);
+      window.addEventListener('scroll', closePop, true);
+    }
+    return d;
+  }
+  function writeWeightPct(p) {
+    try { localStorage.setItem(KEY, String(p / 100)); } catch (e) {}
+    if (popChange) { try { popChange(p / 100); } catch (e) {} }
+    try { window.dispatchEvent(new CustomEvent('fuyao-overall-weight', { detail: { weight: p / 100 } })); } catch (e) {}
+  }
+  function flushPop() {
+    clearTimeout(popTimer); popTimer = null;
+    if (popPending == null) return;
+    var p = popPending; popPending = null;
+    writeWeightPct(p);
+  }
+  function closePop() {
+    if (popPending != null) flushPop();
+    if (popEl) popEl.classList.remove('show');
+    popChange = null;
+  }
+  function openPop(x, y, onChange) {
+    popChange = onChange || null;
+    popPending = null;
+    clearTimeout(popTimer); popTimer = null;
+    var el = buildPop();
+    var p = Math.round(weight() * 100);
+    paintPop(el, p);
+    el.classList.add('show');
+    var vw = window.innerWidth || 400, vh = window.innerHeight || 600;
+    var w = el.offsetWidth || 232, h = el.offsetHeight || 96;
+    var left = x - w / 2;
+    left = Math.max(10, Math.min(left, vw - w - 10));
+    var top = y + 12;
+    if (top + h > vh - 10) top = Math.max(10, y - h - 12);
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+  function bindWeightButton(btn, onChange) {
+    if (!btn || btn._fuyaoOvBound) return;
+    btn._fuyaoOvBound = true;
+    var timer = null, fired = false, sx = 0, sy = 0, resetTimer = null;
+    function openAt(x, y) {
+      fired = true;
+      openPop(x, y, onChange);
+      if (navigator.vibrate) { try { navigator.vibrate(10); } catch (e) {} }
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(function () { fired = false; }, 1200);
+    }
+    btn.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      if (timer) { clearTimeout(timer); timer = null; }
+      openAt(e.clientX, e.clientY);
+    });
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      sx = e.clientX; sy = e.clientY;
+      clearTimeout(timer);
+      timer = setTimeout(function () { timer = null; openAt(sx, sy); }, 420);
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (!timer) return;
+      if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) { clearTimeout(timer); timer = null; }
+    });
+    var stop = function () { if (timer) { clearTimeout(timer); timer = null; } };
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('pointerleave', stop);
+    /* 长按弹出后，松手产生的那次 click 不再切换口径 */
+    btn.addEventListener('click', function (e) {
+      if (!fired) return;
+      fired = false; clearTimeout(resetTimer);
+      e.preventDefault(); e.stopPropagation();
+    }, true);
+  }
+  window.FuyaoOverall = {
+    KEY: KEY, weight: weight, score: score, rankMap: rankMap, attach: attach, label: label,
+    bindWeightButton: bindWeightButton
+  };
+})();
 
 </script>
 <script>
@@ -6748,9 +7001,10 @@ var stage = dom.chart;
           <span>条</span>
           <button class="ghost all-btn" id="lineAllBtn" title="显示全部上榜股票">全部</button>
         </div>
-        <div class="seg" id="srcSeg" title="名次口径：同花顺人气榜 或 东财人气榜">
+        <div class="seg" id="srcSeg" title="名次口径：同花顺人气榜 / 东财人气榜 / 综合排名（与24h页同算法）">
           <button data-src="ths" class="on">同花顺</button>
           <button data-src="em">东财</button>
+          <button data-src="overall">综合</button>
         </div>
       </div>
       <div class="row" style="width:100%;margin-top:2px">
@@ -7182,7 +7436,9 @@ var stage = dom.chart;
         s.chg[idx] = row[4] != null ? Number(row[4]) : null;
       }
     }
-    return { ok: true, times: times, series: Array.from(map.values()), truncated: !!d.truncated };
+    var series = Array.from(map.values());
+    if (window.FuyaoOverall) window.FuyaoOverall.attach(series, rawRows);
+    return { ok: true, times: times, series: series, rows: rawRows, truncated: !!d.truncated };
   }
 
   // 纯前端按区间构建走势数据（旧路径）：兼容 Android 本地桥与旧服务
@@ -7199,29 +7455,41 @@ var stage = dom.chart;
       if (truncated) items = items.slice(-MAX_SLOTS);
       if (items.length < 2) return { ok: true, times: [], series: [], truncated: truncated };
       return fetchRecs(items.map(function (it) { return it.id; })).then(function (recs) {
-        var times = [], map = new Map(), n = items.length;
+        var times = [], map = new Map(), n = items.length, rowsBySlot = new Array(n);
         items.forEach(function (it, idx) {
           var rec = recs[idx] || {};
           times.push({ id: it.id, at: rec.capturedAt || it.at, count: rec.count || 0 });
-          ((rec && rec.rows) || []).forEach(function (row) {
-            var rank = Number(row.rank);
+          var slotRows = [], seen = {};
+          function addRow(row) {
+            if (!row || !row.ticker) return;
+            var tk = String(row.ticker);
+            if (seen[tk]) return;
+            var rank = row.rank != null && row.rank !== '' ? Number(row.rank) : NaN;
             var emRank = row.emRank != null && row.emRank !== '' ? Number(row.emRank) : NaN;
             // 同花顺、东财两套名次各自独立取数：一边没上榜不影响另一边
             if (!isFinite(rank) && !isFinite(emRank)) return;
-            var s = map.get(row.ticker);
+            seen[tk] = 1;
+            slotRows.push([tk, row.name || '', isFinite(rank) ? rank : null, isFinite(emRank) ? emRank : null,
+              row.changePct != null && row.changePct !== '' ? Number(row.changePct) : null]);
+            var s = map.get(tk);
             if (!s) {
-              s = { ticker: row.ticker, name: row.name,
+              s = { ticker: tk, name: row.name,
                 ranks: new Array(n).fill(null), emRanks: new Array(n).fill(null),
                 chg: new Array(n).fill(null) };
-              map.set(row.ticker, s);
+              map.set(tk, s);
             }
             s.name = row.name || s.name;
             if (isFinite(rank)) s.ranks[idx] = rank;
             if (isFinite(emRank)) s.emRanks[idx] = emRank;
             s.chg[idx] = row.changePct != null ? Number(row.changePct) : null;
-          });
+          }
+          (rec.rows || []).forEach(addRow);
+          (rec.emExtra || []).forEach(addRow);
+          rowsBySlot[idx] = slotRows;
         });
-        return { ok: true, times: times, series: Array.from(map.values()), truncated: truncated };
+        var series = Array.from(map.values());
+        if (window.FuyaoOverall) window.FuyaoOverall.attach(series, rowsBySlot);
+        return { ok: true, times: times, series: series, rows: rowsBySlot, truncated: truncated };
       });
     });
   }
@@ -7308,10 +7576,13 @@ var stage = dom.chart;
 
     var stage = state.top;
     var useEm = state.src === 'em';
-    /* 名次口径：同花顺 or 东财。超出当前「前 N 名」的档位按未上榜处理（断线），
-       两边数据各画各的线，互不填补，避免把「东财第 40 名」错当「同花顺第 40 名」。 */
+    var useOverall = state.src === 'overall';
+    var srcKey = useOverall ? 'overallRanks' : (useEm ? 'emRanks' : 'ranks');
+    ensureOverall(d);
+    /* 名次口径：同花顺 / 东财 / 综合。超出当前「前 N 名」的档位按未上榜处理（断线），
+       各套榜单各画各的线，互不填补，避免把「东财第 40 名」错当「同花顺第 40 名」。 */
     var all = d.series.map(function (s) {
-      var src = useEm ? (s.emRanks || []) : (s.ranks || []);
+      var src = s[srcKey] || [];
       var ranks = src.map(function (r) {
         return r != null && isFinite(r) && r <= stage ? r : null;
       });
@@ -7330,6 +7601,7 @@ var stage = dom.chart;
     // 线太多会糊成一团：优先留「现在还在榜上」的，历史掉出的按掉出时间倒序，超出的省略
     var maxSeries = state.lineCap > 0 ? state.lineCap : (stage <= 20 ? 32 : 42);
     var series = all.slice(0, maxSeries);
+    state.currentSeries = all;
     var hiddenByCap = all.length - series.length;
 
     // 聚焦：点击折线后只显示这一只（与 Pages 走势页一致），再点/取消恢复全部。
@@ -7531,13 +7803,13 @@ var stage = dom.chart;
       state.resetScroll = false;
     }
     updateFocusBar();
-    renderFreqBoard(d, useEm);
+    renderFreqBoard(d, state.src);
   }
 
 
   /* ===== 高频上榜榜：按上榜次数排 TOP，内嵌迷你排名曲线 ===== */
   /* 各档时间的排名序列：紧凑名次 chip，悬停显示完整日期时刻与名次；最好名次高亮 */
-  function rankSeq(ranks, times, n, best, fN) {
+  function rankSeq(ranks, times, n, best, fN, stage) {
     var html = '';
     for (var i = 0; i < n; i++) {
       var r = ranks[i];
@@ -7549,13 +7821,32 @@ var stage = dom.chart;
       }
       var isBest = (r === best);
       var isHot = (r <= fN);
-      html += '<i class="freq-rk' + (isHot ? ' hot' : '') + (isBest ? ' best' : '') +
-        '" title="' + esc(at) + ' · 第 ' + r + ' 名">' + r + '</i>';
+      var isOver = stage != null && r > stage;
+      html += '<i class="freq-rk' + (isHot ? ' hot' : '') + (isBest ? ' best' : '') + (isOver ? ' over' : '') +
+        '" title="' + esc(at) + ' · 第 ' + r + ' 名' + (isOver ? '（未进前' + stage + '）' : '') + '">' + r + '</i>';
     }
     return '<span class="freq-seq" title="按住左右拖动 / 滚轮 查看各时段名次"><span class="freq-seq-in">' + html + '</span></span>';
   }
 
-  function renderFreqBoard(d, useEm) {
+  function srcModeNorm(v) {
+    if (v === true) return 'em';
+    if (v === 'em' || v === 'overall') return v;
+    return 'ths';
+  }
+  function srcRanks(s, mode) {
+    if (mode === 'overall') return s.overallRanks || [];
+    if (mode === 'em') return s.emRanks || [];
+    return s.ranks || [];
+  }
+  function ensureOverall(d) {
+    if (!d || !d.rows || !window.FuyaoOverall) return;
+    var w = window.FuyaoOverall.weight();
+    if (d._ovDone && d._ovW === w) return;
+    window.FuyaoOverall.attach(d.series, d.rows, w);
+    d._ovW = w; d._ovDone = true;
+  }
+
+  function renderFreqBoard(d, srcArg) {
     var box = $('freqList');
     if (!box) return;
     state.freqView = [];
@@ -7563,19 +7854,23 @@ var stage = dom.chart;
       box.innerHTML = '<div class="empty">至少需要 2 档记录才能统计高频上榜</div>';
       return;
     }
+    ensureOverall(d);
+    var srcMode = srcModeNorm(srcArg == null ? state.src : srcArg);
     var n = d.times.length, stage = state.top;
     var fc = $('freqCount');
     var showN = fc ? (parseInt(fc.value, 10) || 20) : 20;
     showN = Math.min(Math.max(showN, 5), 50);
     var fN = Math.min(Math.max(freqRankN, 1), stage); // 列统计N不超过顶部抓取上限
+    var ovTip = window.FuyaoOverall ? window.FuyaoOverall.label() : '综合';
 
     var list = [];
     d.series.forEach(function (s) {
-      var src = useEm ? (s.emRanks || []) : (s.ranks || []);
+      var src = srcRanks(s, srcMode);
       var cnt = 0, best = 999, last = 999, first = 999;
       for (var i = 0; i < n; i++) {
         var r = src[i];
         if (r == null || !isFinite(r)) continue;
+        if (r > stage) continue;   // 与高频页同口径：上榜=进前 stage 名
         if (cnt === 0) first = r;
         cnt++;
         if (r < best) best = r;
@@ -7584,17 +7879,20 @@ var stage = dom.chart;
       if (cnt > 0) {
         var enterN = 0;
         for (var j = 0; j < n; j++) { var rr = src[j]; if (rr != null && isFinite(rr) && rr <= fN) enterN++; }
-        // 东财侧统计：无论当前口径如何都算出来，供这一列展示
-        var emCnt = 0, emBest = 999, emLast = null;
+        // 同花顺 / 东财各自统计：与当前口径无关，两列始终显示各自的真实名次
+        var thsBest = 999, emBest = 999, emLast = null;
+        (s.ranks || []).forEach(function (r) {
+          if (r == null || !isFinite(r)) return;
+          if (r < thsBest) thsBest = r;
+        });
         (s.emRanks || []).forEach(function (r) {
           if (r == null || !isFinite(r)) return;
-          emCnt++;
           if (r < emBest) emBest = r;
           emLast = r;
         });
         list.push({ ticker: s.ticker, name: s.name, ranks: src,
           enterN: enterN, cnt: cnt, best: best, last: last, first: first, color: colorOf(s.ticker),
-          emCnt: emCnt, emBest: emBest, emLast: emLast });
+          thsBest: thsBest, emBest: emBest, emLast: emLast });
       }
     });
     list.sort(function (a, b) { return b.cnt - a.cnt || a.best - b.best; });
@@ -7603,9 +7901,10 @@ var stage = dom.chart;
     /* 当前显示的高频榜顺序（含排序口径与「显示前 N 只」截断），K 线名次切换照此走 */
     state.freqView = list.map(function (x) { return { ticker: x.ticker, name: x.name }; });
 
+    var srcLabel = srcMode === 'overall' ? ovTip : (srcMode === 'em' ? '东财' : '同花顺');
     var desc = $('freqDesc');
     if (desc) desc.textContent = '共 ' + total + ' 只 · 上榜=进前' + stage + ' · 前' + fN + '名=进前' + fN + '的档数 · ' +
-      '口径：' + (useEm ? '东财' : '同花顺');
+      '口径：' + srcLabel;
     if (!list.length) { box.innerHTML = '<div class="empty">所选区间没有上榜记录</div>'; return; }
 
     box.innerHTML = list.map(function (x, idx) {
@@ -7613,14 +7912,16 @@ var stage = dom.chart;
       var dcls = delta > 0 ? 'freq-up' : delta < 0 ? 'freq-down' : 'freq-flat';
       var dtxt = delta > 0 ? '↑' + delta : delta < 0 ? '↓' + Math.abs(delta) : '—';
       var emTxt = x.emLast == null ? '—' : ('#' + x.emLast);
+      var thsTxt = x.thsBest === 999 ? '—' : ('#' + x.thsBest);
+      var leadCap = srcMode === 'overall' ? ovTip : (srcMode === 'em' ? '东财人气榜' : '同花顺热榜');
       return '<div class="freq-row' + (state.focus === x.ticker ? ' focused' : '') + '" data-t="' + esc(x.ticker) + '">' +
         '<span class="freq-idx">' + (idx + 1) + '</span>' +
         '<span class="freq-name" data-code="' + esc(x.ticker) + '" title="点看 K 线">' + esc(x.name || x.ticker) + '</span>' +
-        rankSeq(x.ranks, d.times, n, x.best, fN) +
-        '<span class="freq-stat" title="区间内进入前 ' + fN + ' 名的档数">上榜<b>' + x.cnt + '</b>档</span>' +
-        '<span class="freq-stat" title="同花顺热榜 · 区间最好名次 #' + x.best + '">同花顺<b>#' + x.best + '</b></span>' +
-        '<span class="freq-stat em-stat" title="东财人气榜 · 最新 #' + (x.emLast == null ? '未上榜' : x.emLast) + (x.emBest === 999 ? '' : ' · 区间最好 #' + x.emBest) + '">东财<b>' + emTxt + '</b></span>' +
-        '<span class="freq-stat ' + dcls + '">' + dtxt + '</span>' +
+        rankSeq(x.ranks, d.times, n, x.best, fN, stage) +
+        '<span class="freq-stat" title="' + esc(leadCap) + ' · 区间内进入前 ' + stage + ' 名的档数（其中前' + fN + '名 ' + x.enterN + ' 档）">上榜<b>' + x.cnt + '</b>档</span>' +
+        '<span class="freq-stat" title="同花顺热榜 · 区间最好名次 ' + (thsTxt === '—' ? '未上榜' : thsTxt) + '">同花顺<b>' + thsTxt + '</b></span>' +
+        '<span class="freq-stat em-stat" title="东财人气榜 · 最新 ' + (x.emLast == null ? '未上榜' : '#' + x.emLast) + (x.emBest === 999 ? '' : ' · 区间最好 #' + x.emBest) + '">东财<b>' + emTxt + '</b></span>' +
+        '<span class="freq-stat ' + dcls + '" title="区间内名次变化">' + dtxt + '</span>' +
         '</div>';
     }).join('');
     if (window.FreqSeq) window.FreqSeq.bind(box, 'always');
@@ -7645,14 +7946,14 @@ var stage = dom.chart;
     }
   }
   var freqCountEl = $('freqCount');
-  if (freqCountEl) freqCountEl.addEventListener('change', function () { if (state.data) renderFreqBoard(state.data, state.src === 'em'); });
+  if (freqCountEl) freqCountEl.addEventListener('change', function () { if (state.data) renderFreqBoard(state.data, state.src); });
   var freqRankEl = $('freqRankN');
   if (freqRankEl) freqRankEl.addEventListener('change', function () {
     var v = parseInt(freqRankEl.value, 10);
     if (!isFinite(v)) v = 10;
     v = Math.min(Math.max(v, 5), 100);
     freqRankEl.value = v; freqRankN = v;
-    if (state.data) renderFreqBoard(state.data, state.src === 'em');
+    if (state.data) renderFreqBoard(state.data, state.src);
   });
 
   function svgOf(wrap) { return wrap.querySelector('svg'); }
@@ -7735,7 +8036,8 @@ var stage = dom.chart;
       g.addEventListener('mousemove', function (e) {
         e.stopPropagation();
         var tk = g.getAttribute('data-t');
-        var s = series.filter(function (x) { return x.ticker === tk; })[0];
+        var arr = state.currentSeries || [];
+        var s = arr.filter(function (x) { return x.ticker === tk; })[0];
         if (!s) return;
         var i = idxAt(toLocalX(e));
         band.setAttribute('transform', 'translate(' + xAt(i).toFixed(1) + ',0)');
@@ -7891,13 +8193,20 @@ var stage = dom.chart;
     applyLineCap(9999);
   });
 
-  /* 名次口径切换：同花顺 / 东财（两套榜单各画各的线，缺档就是断线，不互相填补） */
+  /* 名次口径切换：同花顺 / 东财 / 综合（综合与 24h 页共用权重和算法） */
   function updateSrcUI() {
     var seg = $('srcSeg');
     if (!seg) return;
+    var ovTitle = (window.FuyaoOverall ? window.FuyaoOverall.label() : '综合排名') + '（长按可调权重）';
     Array.prototype.forEach.call(seg.querySelectorAll('button[data-src]'), function (b) {
       b.classList.toggle('on', b.dataset.src === state.src);
+      if (b.dataset.src === 'overall') b.title = ovTitle;
     });
+  }
+  function handleWeightChange() {
+    if (state.data) state.data._ovDone = false;
+    updateSrcUI();
+    if (state.data && state.src === 'overall') render();
   }
   (function () {
     var seg = $('srcSeg');
@@ -7914,10 +8223,18 @@ var stage = dom.chart;
     });
     try {
       var saved = localStorage.getItem('fuyao_trend_src');
-      if (saved === 'em' || saved === 'ths') state.src = saved;
+      if (saved === 'em' || saved === 'ths' || saved === 'overall') state.src = saved;
     } catch (err) {}
     updateSrcUI();
+    var ovBtn = seg.querySelector('button[data-src="overall"]');
+    if (ovBtn && window.FuyaoOverall && window.FuyaoOverall.bindWeightButton) {
+      window.FuyaoOverall.bindWeightButton(ovBtn, handleWeightChange);
+    }
   })();
+  window.addEventListener('storage', function (e) {
+    if (e.key !== 'fuyao_overall_weight') return;
+    handleWeightChange();
+  });
 
   function updateRangeUI() {
     Array.prototype.forEach.call($('rangeSeg').querySelectorAll('button'), function (b) {
@@ -7988,7 +8305,7 @@ var stage = dom.chart;
 
   /* 股票搜索：代码 / 名称 / 拼音首字母 / 全拼，选中后滚动定位并高亮 */
   function currentRankOf(s) {
-    var rs = s.ranks || s.emRanks || [];
+    var rs = srcRanks(s, state.src) || [];
     for (var i = rs.length - 1; i >= 0; i--) if (rs[i] != null) return rs[i];
     return null;
   }
@@ -8109,7 +8426,7 @@ window.openKlineForTrend = function (code, name, date, rankList) {
 </script>
 <script src="shared-sync.js"></script>
 <script src="update-check.js"></script>
-<script src="shared-notice.js"></script>
+<script src="shared-notice.js"></script><script src="shared-support.js"></script>
 <script>
 /* 静态站兜底：页面里 goPage 有多份（shared-nav 一份、各页骨架一份），最后一份对
    不认识的页会直接 location.href = '/lianban.html'；Pages 站点在仓库子目录下，
