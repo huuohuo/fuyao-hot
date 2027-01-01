@@ -5,7 +5,7 @@
 
 <title>情绪 · 聚焦</title>
 <meta name="theme-color" content="#0b1220">
-<link rel="icon" href="/icon-192.png?v=13.8.9">
+<link rel="icon" href="/icon-192.png?v=13.9.9">
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   :root{
@@ -2308,6 +2308,249 @@ body.on-light #fnSetBtn{background:rgba(255,255,255,.92);color:#16202e;border-co
 
 
 
+
+/* ===== 综合排名工具：高频页 / 排名页 / 手机高频页共用 24h 页同一套综合算法与权重 ===== */
+(function () {
+  'use strict';
+  var KEY = 'fuyao_overall_weight';
+  function weight() {
+    var w = 0.7;
+    try {
+      var v = parseFloat(localStorage.getItem(KEY));
+      if (isFinite(v) && v > 0 && v < 1) w = v;
+    } catch (e) {}
+    return w;
+  }
+  function score(rank, emRank, w) {
+    var ht = rank != null && rank !== '' && isFinite(Number(rank));
+    var he = emRank != null && emRank !== '' && isFinite(Number(emRank));
+    if (!ht && !he) return Infinity;
+    if (ht && !he) return Number(rank);
+    if (!ht && he) return Number(emRank);
+    return Number(rank) * w + Number(emRank) * (1 - w);
+  }
+  function rowParts(row) {
+    if (!row) return null;
+    if (Array.isArray(row)) return { ticker: row[0] != null ? String(row[0]) : '', name: row[1] || '', rank: row[2], emRank: row[3] };
+    return { ticker: row.ticker != null ? String(row.ticker) : '', name: row.name || '', rank: row.rank, emRank: row.emRank };
+  }
+  /* rows 为同一档的并集（同花顺 rows + 东财独有 emExtra），返回 ticker -> 综合名次 */
+  function rankMap(rows, w) {
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var seen = {}, arr = [];
+    (rows || []).forEach(function (raw) {
+      var r = rowParts(raw);
+      if (!r || !r.ticker || seen[r.ticker]) return;
+      seen[r.ticker] = 1;
+      arr.push({ ticker: r.ticker, rank: r.rank, emRank: r.emRank, i: arr.length });
+    });
+    arr.sort(function (a, b) {
+      var d = score(a.rank, a.emRank, W) - score(b.rank, b.emRank, W);
+      return d || (a.i - b.i);
+    });
+    var m = {};
+    arr.forEach(function (o, i) { m[o.ticker] = i + 1; });
+    return m;
+  }
+  /* 给 series 每只股票补 overallRanks 数组（与 ranks/emRanks 对齐） */
+  function attach(series, rowsBySlot, w) {
+    if (!series || !rowsBySlot) return;
+    var W = (w != null && isFinite(w) && w > 0 && w < 1) ? w : weight();
+    var n = rowsBySlot.length;
+    var maps = new Array(n);
+    for (var i = 0; i < n; i++) maps[i] = rankMap(rowsBySlot[i], W);
+    for (var j = 0; j < series.length; j++) {
+      var s = series[j];
+      if (!s) continue;
+      if (!s.overallRanks || s.overallRanks.length !== n) {
+        s.overallRanks = new Array(n);
+        for (var k = 0; k < n; k++) s.overallRanks[k] = null;
+      }
+      for (var x = 0; x < n; x++) {
+        var v = maps[x][s.ticker];
+        s.overallRanks[x] = v == null ? null : v;
+      }
+    }
+  }
+  function label() {
+    var p = Math.round(weight() * 100);
+    return '综合（同花顺 ' + p + '% / 东财 ' + (100 - p) + '%）';
+  }
+
+  /* 综合按钮权重浮层：长按或右键「综合」打开，与 24h 页共用同一个权重键 */
+  var POP_ID = 'ovrSelPop';
+  var popEl = null, popChange = null, popPending = null, popTimer = null, popDismissBound = false;
+  function injectPopCss() {
+    if (document.getElementById('ovrSelPopCss')) return;
+    var s = document.createElement('style');
+    s.id = 'ovrSelPopCss';
+    s.textContent = [
+      '#ovrSelPop{position:fixed;z-index:100120;width:232px;padding:11px 12px 9px;border-radius:12px;background:rgba(16,23,34,.97);border:1px solid rgba(255,154,94,.26);box-shadow:0 16px 42px rgba(0,0,0,.5);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:none;color:#e6edf7;font-size:12px;user-select:none;-webkit-user-select:none;font-family:inherit;box-sizing:border-box}',
+      '#ovrSelPop.show{display:block}',
+      '#ovrSelPop .ovr-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px}',
+      '#ovrSelPop .ovr-name{font-size:11px;color:#8fa3c0;margin-right:3px;font-weight:500}',
+      '#ovrSelPop .ovr-w{font-weight:700;font-variant-numeric:tabular-nums;font-size:13px}',
+      '#ovrSelPop .ovr-w.ths{color:#ff9a5e}',
+      '#ovrSelPop .ovr-w.em{color:#5aa9ff}',
+      '#ovrSelPop .ovr-slider{position:relative;height:18px;margin:1px 0 7px}',
+      '#ovrSelPop .ovr-mix{position:absolute;left:0;right:0;top:6px;height:6px;border-radius:3px;overflow:hidden;display:flex;background:rgba(255,255,255,.08)}',
+      '#ovrSelPop .ovr-mix i{display:block;height:100%;background:linear-gradient(90deg,#ff9a5e,#ff7a2f)}',
+      '#ovrSelPop .ovr-mix b{display:block;height:100%;background:linear-gradient(90deg,#3f86d6,#5aa9ff)}',
+      '#ovrSelPop input[type=range]{-webkit-appearance:none;appearance:none;position:absolute;left:0;right:0;top:0;width:100%;height:18px;background:transparent;margin:0;outline:none;cursor:pointer}',
+      '#ovrSelPop input[type=range]::-webkit-slider-runnable-track{height:18px;background:transparent}',
+      '#ovrSelPop input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;margin-top:2px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:grab}',
+      '#ovrSelPop input[type=range]:active::-webkit-slider-thumb{cursor:grabbing}',
+      '#ovrSelPop input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #ff9a5e;cursor:grab}',
+      '#ovrSelPop .ovr-foot{display:flex;justify-content:flex-end}',
+      '#ovrSelPop .ovr-reset{background:none;border:0;color:#8fa3c0;font-size:11px;cursor:pointer;font-family:inherit;padding:2px 0}',
+      '#ovrSelPop .ovr-reset:hover{color:#ff9a5e}',
+      'body.on-light #ovrSelPop{background:rgba(255,255,255,.98);border-color:rgba(0,0,0,.12);box-shadow:0 16px 42px rgba(15,30,50,.22);color:#16202e}',
+      'body.on-light #ovrSelPop .ovr-name,body.on-light #ovrSelPop .ovr-reset{color:#5b6f88}',
+      '#srcSeg button[data-src="overall"],#mfSrcSeg button[data-src="overall"]{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:manipulation}'
+    ].join('');
+    (document.head || document.documentElement).appendChild(s);
+  }
+  function clampPct(v) {
+    var n = Math.round(Number(v) / 5) * 5;
+    if (!isFinite(n)) return 70;
+    return Math.min(95, Math.max(5, n));
+  }
+  function qPop(el, key) { return el.querySelector('[data-ovr="' + key + '"]'); }
+  function paintPop(el, pct) {
+    var p = clampPct(pct), a = 100 - p;
+    var ths = qPop(el, 'ths'), em = qPop(el, 'em');
+    var aBar = qPop(el, 'mixA'), bBar = qPop(el, 'mixB');
+    var range = el.querySelector('input[type=range]');
+    if (ths) ths.textContent = p + '%';
+    if (em) em.textContent = a + '%';
+    if (aBar) aBar.style.width = p + '%';
+    if (bBar) bBar.style.width = a + '%';
+    if (range && Number(range.value) !== p) range.value = p;
+  }
+  function buildPop() {
+    if (popEl) return popEl;
+    injectPopCss();
+    var d = document.createElement('div');
+    d.id = POP_ID;
+    d.setAttribute('role', 'dialog');
+    d.setAttribute('aria-label', '综合权重');
+    d.innerHTML =
+      '<div class="ovr-head">' +
+        '<span><span class="ovr-name">同花顺</span><span class="ovr-w ths" data-ovr="ths">70%</span></span>' +
+        '<span><span class="ovr-name">东财</span><span class="ovr-w em" data-ovr="em">30%</span></span>' +
+      '</div>' +
+      '<div class="ovr-slider"><div class="ovr-mix"><i data-ovr="mixA" style="width:70%"></i><b data-ovr="mixB" style="width:30%"></b></div>' +
+      '<input type="range" min="5" max="95" step="5" value="70" aria-label="综合权重（同花顺占比）"></div>' +
+      '<div class="ovr-foot"><button type="button" class="ovr-reset" data-ovr="reset">恢复默认</button></div>';
+    document.body.appendChild(d);
+    popEl = d;
+    var range = d.querySelector('input[type=range]');
+    d.addEventListener('input', function (e) {
+      if (!e.target || e.target !== range) return;
+      var p = clampPct(Number(range.value));
+      paintPop(d, p);
+      popPending = p;
+      clearTimeout(popTimer);
+      popTimer = setTimeout(flushPop, 120);
+    });
+    d.addEventListener('change', function (e) {
+      if (e.target && e.target === range) flushPop();
+    });
+    d.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var t = e.target && e.target.closest ? e.target.closest('[data-ovr="reset"]') : null;
+      if (t) { paintPop(d, 70); popPending = 70; flushPop(); }
+    });
+    d.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+    d.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    if (!popDismissBound) {
+      popDismissBound = true;
+      document.addEventListener('pointerdown', function (e) {
+        if (!popEl || !popEl.classList.contains('show')) return;
+        if (popEl.contains(e.target)) return;
+        closePop();
+      }, true);
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePop(); });
+      window.addEventListener('resize', closePop);
+      window.addEventListener('scroll', closePop, true);
+    }
+    return d;
+  }
+  function writeWeightPct(p) {
+    try { localStorage.setItem(KEY, String(p / 100)); } catch (e) {}
+    if (popChange) { try { popChange(p / 100); } catch (e) {} }
+    try { window.dispatchEvent(new CustomEvent('fuyao-overall-weight', { detail: { weight: p / 100 } })); } catch (e) {}
+  }
+  function flushPop() {
+    clearTimeout(popTimer); popTimer = null;
+    if (popPending == null) return;
+    var p = popPending; popPending = null;
+    writeWeightPct(p);
+  }
+  function closePop() {
+    if (popPending != null) flushPop();
+    if (popEl) popEl.classList.remove('show');
+    popChange = null;
+  }
+  function openPop(x, y, onChange) {
+    popChange = onChange || null;
+    popPending = null;
+    clearTimeout(popTimer); popTimer = null;
+    var el = buildPop();
+    var p = Math.round(weight() * 100);
+    paintPop(el, p);
+    el.classList.add('show');
+    var vw = window.innerWidth || 400, vh = window.innerHeight || 600;
+    var w = el.offsetWidth || 232, h = el.offsetHeight || 96;
+    var left = x - w / 2;
+    left = Math.max(10, Math.min(left, vw - w - 10));
+    var top = y + 12;
+    if (top + h > vh - 10) top = Math.max(10, y - h - 12);
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+  function bindWeightButton(btn, onChange) {
+    if (!btn || btn._fuyaoOvBound) return;
+    btn._fuyaoOvBound = true;
+    var timer = null, fired = false, sx = 0, sy = 0, resetTimer = null;
+    function openAt(x, y) {
+      fired = true;
+      openPop(x, y, onChange);
+      if (navigator.vibrate) { try { navigator.vibrate(10); } catch (e) {} }
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(function () { fired = false; }, 1200);
+    }
+    btn.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      if (timer) { clearTimeout(timer); timer = null; }
+      openAt(e.clientX, e.clientY);
+    });
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button === 2 || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      sx = e.clientX; sy = e.clientY;
+      clearTimeout(timer);
+      timer = setTimeout(function () { timer = null; openAt(sx, sy); }, 420);
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (!timer) return;
+      if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) { clearTimeout(timer); timer = null; }
+    });
+    var stop = function () { if (timer) { clearTimeout(timer); timer = null; } };
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('pointerleave', stop);
+    /* 长按弹出后，松手产生的那次 click 不再切换口径 */
+    btn.addEventListener('click', function (e) {
+      if (!fired) return;
+      fired = false; clearTimeout(resetTimer);
+      e.preventDefault(); e.stopPropagation();
+    }, true);
+  }
+  window.FuyaoOverall = {
+    KEY: KEY, weight: weight, score: score, rankMap: rankMap, attach: attach, label: label,
+    bindWeightButton: bindWeightButton
+  };
+})();
 
 </script>
 <script>
@@ -7481,7 +7724,7 @@ setInterval(load, 5 * 60 * 1000);
 <script src="shared-theme-ui.js"></script>
 <script src="shared-sync.js"></script>
 <script src="update-check.js"></script>
-<script src="shared-notice.js"></script>
+<script src="shared-notice.js"></script><script src="shared-support.js"></script>
 <script>
 /* 静态站兜底：页面里 goPage 有多份（shared-nav 一份、各页骨架一份），最后一份对
    不认识的页会直接 location.href = '/lianban.html'；Pages 站点在仓库子目录下，
