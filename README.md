@@ -15,7 +15,7 @@
 
 ## 这是什么
 
-**聚焦**是一个跑在本机的 A 股短线复盘工具：每个整点自动抓取同花顺热榜与东财连板数据并落盘，提供 **24h 榜单、排名走势、高频、连板、情绪、历史热榜、笔记和个股 K 线**。同一套前端供 PC 网页、Windows 桌面壳、安卓 App 和网页静态版使用，数据默认只存在自己的设备里。
+**聚焦**是一个跑在本机的 A 股短线复盘工具：每个整点自动抓取同花顺热榜与东财连板数据并落盘，提供 **24h 榜单、排名走势、高频、连板、情绪、历史热榜、笔记和个股 K 线**。同一套前端供 PC 网页、Windows 桌面壳和安卓 App 使用，数据默认只存在自己的设备里。
 
 ## 界面预览
 
@@ -79,7 +79,7 @@
 | PC 网页 | <http://127.0.0.1:8790/> | Node 常驻服务，零 npm 依赖 |
 | Windows | `FuyaoHotSetupCN.exe` | WebView2 桌面壳 + 托盘常驻；安装到 `%LOCALAPPDATA%\聚焦`，写 HKCU 卸载项、App Paths、开机自启与快捷方式，保留已有配置和记录 |
 | 安卓 App | `FuyaoHotLocal.apk` | 本地独立版，数据存 App 私有目录，卸载才会清空；右下角「⋯」是菜单入口 |
-| 网页静态版 | <https://huuohuo.github.io/fuyao-hot/> | GitHub Pages 在线查看 24h / 排名 / 高频 / 情绪，数据来自仓库公开快照 |
+| 下载页 | <https://huuohuo.github.io/fuyao-hot/download/> | GitHub Pages 仅提供安装包下载与使用说明，不提供公开网页版 |
 
 安卓端与电脑端差异：安卓端内置 24h 与高频页，导出 CSV（不是多工作表 xlsx），不含排名 / 连板 / 情绪 / 历史 / 笔记等电脑端页面；覆盖率从安装当天起算。
 
@@ -125,8 +125,7 @@
 # 1) 改完 public/*.html 后重建 SPA 页面快照（切页读取 pages/*.js）
 node _build-pages.js
 
-# 2) 重建 iOS / 网页静态站与 GitHub Pages（docs/）
-python ios\build-ios.py
+# 2) 重建 GitHub Pages（docs/：站点根下载入口 + 下载页 + 说明书；不发布公开网页版）
 python scripts\build-pages.py
 
 # 3) 安卓安装包
@@ -143,7 +142,7 @@ pwsh -File scripts\publish.ps1
 - `scripts\publish.ps1` 使用 Windows 凭据管理器里的 `git:https://github.com` token，更新线上 `docs/download/version.js`、下载页与图标，并把 APK / EXE 上传到对应 tag 的 GitHub Release。
 - 安装包资产固定名：`FuyaoHotLocal.apk` / `FuyaoHotSetupCN.exe`，保证 `releases/latest/download/<资产名>` 直链可用。
 - 单独重传 APK：`pwsh -File scripts\upload-apk.ps1`。
-- 线上页面由 GitHub Pages 从仓库 `docs/` 目录发布；`public\download.html` 是下载页唯一源，`scripts\build-pages.py` 的 `build_download()` 生成 `docs\download\` 静态副本。
+- 线上页面由 GitHub Pages 从仓库 `docs/` 目录发布；不提供公开网页版，根入口只引导下载，`public\download.html` 是下载页唯一源，`scripts\build-pages.py` 的 `build_download()` 生成 `docs\download\` 静态副本，`docs\` 下的历史数据仍供 App 云端同步使用。
 - 更细的架构、前端、发版规则与踩坑记录见 `.agents\`（入口 `AGENTS.md`）。
 
 ## 目录结构
@@ -156,7 +155,7 @@ fuyao247\
 ├─ desktop\               WebView2 桌面壳
 ├─ dist-exe\              IExpress 安装包工程
 ├─ ios\ + share-site\     iOS / 网页静态站构建与产物
-├─ docs\                  GitHub Pages 静态站（含 download\ 下载页）
+├─ docs\                  GitHub Pages 下载页、使用说明与云端同步数据（无公开网页版）
 ├─ data\                  records / limit / config.json / 日志（不提交密钥）
 └─ scripts\               发版、同步、检查与维护脚本
 ```
